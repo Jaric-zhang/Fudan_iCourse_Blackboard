@@ -22,7 +22,9 @@ def save_notes(out, meta, events, speech, end_ms):
     lines = ["# 黑板与课堂语音", "", "时间对应原录播。板书为采样时刻的可见内容，语音按与相邻采样区间的重叠列出。", ""]
     for event in events:
         lines.extend(["## " + timestamp(event["time_ms"]), ""])
-        if not event["panels"]:
+        if event.get("vision_error"):
+            lines.append("此采样的视觉识别失败；本段语音仍可核对。")
+        elif not event["panels"]:
             lines.append("画面中未识别到实体黑板。")
         for panel in event["panels"]:
             lines.append(f"[核对板书原图]({panel['image']})")

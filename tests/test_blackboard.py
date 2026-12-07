@@ -10,7 +10,7 @@ from PIL import Image
 
 from blackboard.cli import sample_frame
 from blackboard.notes import save_notes
-from blackboard.recording import Unavailable, make_clip, published_views, select_camera
+from blackboard.recording import Unavailable, make_clip, published_views, select_camera, stage_views
 from blackboard.vision import BoardReader, boxes, catalog_choice, reading, parse_reply
 
 
@@ -89,6 +89,11 @@ class RecognitionTests(unittest.TestCase):
             streams = {"room": ["-i", str(video)], "sound": ["-i", str(audio)]}
             self.assertAlmostEqual(make_clip(streams, "room", "", 1, 2, clip), 2, delta=0.2)
             self.assertEqual(sample_frame(["-i", str(clip)], 1).size, (480, 240))
+            streams["broken"] = ["-i", str(root/"missing.mp4")]
+            views = {"broken": ("teacher", ""), "room": ("classroom", ""), "sound": ("sound", "")}
+            chosen, sound, staged = stage_views(views, streams, "", "", 1, 2, root, lambda _: True)
+            self.assertEqual((chosen, sound), ("room", "sound"))
+            self.assertEqual(set(staged), {"room", "sound"})
 
 
 if __name__ == "__main__":

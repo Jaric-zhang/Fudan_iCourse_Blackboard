@@ -61,7 +61,7 @@ def select_camera(views, requested, board_visible=None):
     raise Unavailable("Select a classroom camera explicitly. Available keys: " + ", ".join(views))
 
 
-def find_recording(client, course_ids, lecture_id, requested, inspect_stream=None):
+def find_recording(client, course_ids, lecture_id):
     for course in course_ids:
         course_info = client.get_course_detail(course)
         lectures = sorted(course_info["lectures"], key=lambda x: (x["date"], str(x["sub_id"])), reverse=True)
@@ -82,9 +82,8 @@ def find_recording(client, course_ids, lecture_id, requested, inspect_stream=Non
                 url, headers = client.get_stream_params(signed)
                 return ["-rw_timeout", "30000000", "-headers", headers, "-i", url]
             streams = {key: stream(key) for key in views}
-            camera = select_camera(views, requested, (lambda key: inspect_stream(streams[key])) if inspect_stream else None)
-            return camera, streams, {"course_id": course, "lecture_id": sub, "date": lecture["date"],
-                                     "title": lecture["sub_title"], "camera": camera, "views": list(views)}
+            return views, streams, {"course_id": course, "lecture_id": sub, "date": lecture["date"],
+                                    "title": lecture["sub_title"], "views": list(views)}
     raise Unavailable("No released recording with a published MP4 found for the selected course/lecture.")
 
 
@@ -118,6 +117,81 @@ def probe(source):
     info = json.loads(run.stdout)
     return float(info["format"]["duration"]), {s["codec_type"] for s in info["streams"]}
 
+
+def media_error(stderr):
+    message = stderr.decode(errors="replace").lower()
+    match = re.search(r"\b(?:http error|server returned|http/\d\.\d)\s+(\d{3})", message)
+    if match:
+        return "HTTP " + match.group(1)
+    for detail in ("invalid data", "timed out", "not found", "connection reset", "end of file",
+                   "moov atom not found", "immediate exit", "could not seek", "does not contain any stream"):
+        if detail in message:
+            return detail
+    return "media decode failed"
+
+
+def stage_views(views, streams, requested, audio_view, start, seconds, work, inspect_frame):
+    """Read authorized playback once before model calls; inspect only local clips."""
+    ready, kinds = {}, {}
+    order = list(streams)
+    if requested and requested not in views:
+        raise ValueError("Unknown requested camera.")
+    if audio_view and audio_view not in views:
+        raise ValueError("Unknown requested audio view.")
+
+    def stage(key):
+        if key in ready:
+            return ready[key]
+        target = work / f"view-{order.index(key)}.mkv"
+        command = ["ffmpeg", "-nostdin", "-v", "error", "-ss", str(start), *streams[key]]
+        if seconds:
+            command += ["-t", str(seconds)]
+        command += ["-map", "0:v:0?", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "ultrafast",
+                    "-crf", "17", "-c:a", "aac", "-threads", "2", "-y", str(target)]
+        proc = subprocess.run(command, capture_output=True, timeout=max(180, seconds * 3 + 120) if seconds else 14400)
+        ready[key] = None
+        if proc.returncode or not target.is_file() or not target.stat().st_size:
+            print(f"Published view {order.index(key)+1}: {media_error(proc.stderr)}.", flush=True)
+            return None
+        local = ["-i", str(target)]
+        try:
+            duration, types = probe(local)
+        except (Unavailable, KeyError, ValueError):
+            print(f"Published view {order.index(key)+1}: empty or undecodable clip.", flush=True)
+            return None
+        if duration > 0:
+            ready[key], kinds[key] = local, types
+        return ready[key]
+
+    candidates = []
+    for key, (label, _) in views.items():
+        if not re.search(r"ppt|slides?|desktop|screen|课件|投影|学生|student", label, re.I):
+            candidates.append(key)
+    try:
+        preferred = select_camera(views, requested)
+    except Unavailable:
+        preferred = None
+    if preferred:
+        candidates = [preferred] if requested else [preferred] + [k for k in candidates if k != preferred]
+    chosen = None
+    for key in candidates:
+        if stage(key) and "video" in kinds[key]:
+            if chosen is None:
+                chosen = key
+            if key == preferred or len(candidates) == 1 or inspect_frame(ready[key]):
+                chosen = key
+                break
+    if chosen is None:
+        raise Unavailable("No published classroom view could be decoded within the selected time range.")
+    sound = audio_view or chosen
+    if audio_view:
+        if not stage(sound) or "audio" not in kinds[sound]:
+            raise Unavailable("The selected audio view could not be read.")
+    elif "audio" not in kinds[chosen]:
+        sound = next((k for k in order if stage(k) and "audio" in kinds[k]), None)
+        if sound is None:
+            raise Unavailable("The released views have no decodable audio in this clip.")
+    return chosen, sound, {k: value for k,value in ready.items() if value}
 
 def make_clip(streams, camera, audio_view, start, seconds, dest):
     duration, kinds = probe(streams[camera])
