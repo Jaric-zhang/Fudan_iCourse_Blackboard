@@ -19,10 +19,10 @@ physical board panel, maximum four. For a slide-only scene return an empty list.
 
 READ = """Transcribe only visible handwritten mathematical expressions on this physical
 classroom board, reading top to bottom, left to right. Ignore the instructor, slides,
-projected material, captions, posters and printed text. Do not infer hidden symbols or
-supply mathematically plausible missing lines. Return only JSON with status equal to
-readable, blank, unreadable, or no_board, and formulas an array of objects
-{"latex":"valid LaTeX without $ delimiters","uncertain":false}. Mark partly legible
+projected material, captions, posters and printed text. Return exactly one JSON object:
+{"status":"readable","formulas":[{"latex":"x^2","uncertain":false}]}.
+Replace the example with actual visible writing. The status must be readable, blank,
+unreadable, or no_board. Do not infer hidden symbols or supply missing lines. Mark partly legible
 expressions uncertain and use \\square for an unknown symbol. If no expression can be
 read return an empty array. Escape LaTeX backslashes for JSON."""
 
@@ -78,20 +78,32 @@ def parse_reply(content):
 
 
 def reading(payload):
-    status = payload["status"]
-    items = payload["formulas"]
+    if isinstance(payload, list):
+        items, status = payload, None
+    elif isinstance(payload, dict):
+        status = payload.get("status")
+        items = payload.get("formulas", payload.get("expressions"))
+        if items is None and status in {"blank", "unreadable", "no_board"}:
+            items = []
+    else:
+        raise ValueError("Invalid reading root")
+    if status is None and isinstance(items, list) and items:
+        status = "readable"
     if status not in {"readable", "blank", "unreadable", "no_board"} or not isinstance(items, list):
         raise ValueError("Invalid reading")
     if (status == "readable") != bool(items):
         raise ValueError("Inconsistent formula status")
     result = []
     for item in items:
-        tex = item["latex"]
+        if isinstance(item, str):
+            item = {"latex": item}
+        if not isinstance(item, dict):
+            raise ValueError("Invalid formula record")
+        tex = item.get("latex", item.get("formula"))
         if not isinstance(tex, str) or not tex.strip() or any(ord(char) < 32 for char in tex):
             raise ValueError("Malformed LaTeX text")
-        if type(item["uncertain"]) is not bool:
-            raise ValueError("Missing uncertainty flag")
-        result.append({"latex": tex.strip(), "uncertain": item["uncertain"]})
+        # Absent or ambiguous confidence always requests human review.
+        result.append({"latex": tex.strip(), "uncertain": item.get("uncertain") is not False})
     return {"status": status, "formulas": result}
 
 
@@ -118,7 +130,7 @@ class BoardReader:
             catalog = reply.json()
             self.model = catalog_choice(catalog)
             available = {entry.get("id") for entry in catalog.get("data", [])}
-            self.alternate = next((m for m in (VISION_MODELS[-1], *VISION_MODELS)
+            self.alternate = next((m for m in VISION_MODELS
                                    if m != self.model and m in available), None)
         print(f"Vision model: {self.model}", flush=True)
 
@@ -129,8 +141,13 @@ class BoardReader:
             if not self.alternate or any(code in str(exc) for code in ("HTTP 401", "HTTP 403", "HTTP 429")):
                 raise
             print(f"Primary vision model failed: {exc}. Trying {self.alternate}.", flush=True)
+            primary = self.model
             self.model, self.alternate = self.alternate, None
-            return self._request(image, prompt, validate, limit)
+            try:
+                return self._request(image, prompt, validate, limit)
+            except RuntimeError:
+                self.model = primary
+                raise
 
     def _request(self, image, prompt, validate, limit):
         view = image.copy()
