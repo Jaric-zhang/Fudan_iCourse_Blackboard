@@ -14,7 +14,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 from PIL import Image
 
 from .notes import save_notes
-from .recording import find_recording, login, make_clip
+from .recording import find_recording, login, make_clip, stage_views
 from .vision import BoardReader, boxes
 
 
@@ -85,6 +85,7 @@ def run(args):
         evidence = notes / "boards"
         evidence.mkdir(parents=True)
         clip = work / "clip.mp4"
+        clip_start, sound = args.start, args.audio_view
         with contextlib.ExitStack() as stack:
             if args.video:
                 if not args.video.is_file():
@@ -97,10 +98,19 @@ def run(args):
                 print("Opening released iCourse playback.", flush=True)
                 client = login()
                 stack.callback(client.vpn.session.close)
+                views, remote, meta = find_recording(client, ids, args.lecture)
+                print(f"Selecting from {len(views)} published playback views.", flush=True)
                 def board_visible(stream):
-                    return bool(reader.locate(sample_frame(stream, args.start)))
-                camera, streams, meta = find_recording(client, ids, args.lecture, args.camera, board_visible)
-            length = make_clip(streams, camera, args.audio_view, args.start, args.seconds, clip)
+                    try:
+                        return bool(reader.locate(sample_frame(stream, 0)))
+                    except RuntimeError as exc:
+                        print(f"Camera inspection unavailable: {exc}", flush=True)
+                        return False
+                camera, sound, streams = stage_views(views, remote, args.camera, args.audio_view, args.start,
+                                                      args.seconds, work, board_visible)
+                meta["camera"], meta["audio_view"] = camera, sound
+                clip_start = 0
+            length = make_clip(streams, camera, sound, clip_start, args.seconds, clip)
         print(f"Transcribing {length:.1f} seconds of audio locally.", flush=True)
         with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink):
             _, segments = Transcriber().transcribe_video(str(clip))
@@ -113,16 +123,24 @@ def run(args):
             frame = sample_frame(["-i", str(clip)], second)
             signature = hashlib.sha256(frame.tobytes()).digest()
             at = offset + second * 1000
-            panels = events[-1]["panels"] if signature == previous else reader.analyze(frame, args.roi, evidence, str(at))
-            events.append({"time_ms": at, "panels": panels})
-            previous = signature
+            event = {"time_ms": at, "panels": []}
+            try:
+                event["panels"] = events[-1]["panels"] if signature == previous else reader.analyze(frame, args.roi, evidence, str(at))
+                previous = signature
+            except RuntimeError as exc:
+                event["vision_error"] = str(exc)
+                previous = None
+                print(f"Board sample unavailable: {exc}", flush=True)
+            events.append(event)
         meta.update(start_ms=offset, interval_seconds=args.interval, model=reader.model)
         save_notes(notes, meta, events, speech, end)
         if args.encrypted:
             encrypt_results(notes, dest)
         else:
             notes.rename(dest)
-        counts = {"seconds": round(length, 2), "samples": len(events), "speech_segments": len(speech),
+        failed = sum("vision_error" in e for e in events)
+        counts = {"status": "partial" if failed else "complete", "failed_board_samples": failed,
+                  "seconds": round(length, 2), "samples": len(events), "speech_segments": len(speech),
                   "board_samples": sum(bool(e["panels"]) for e in events),
                   "formula_observations": sum(len(p["formulas"]) for e in events for p in e["panels"]),
                   "uncertain_observations": sum(f["uncertain"] for e in events for p in e["panels"] for f in p["formulas"])}
