@@ -45,7 +45,7 @@ python -m blackboard.cli --video lecture.mp4 --start 300 --seconds 60 --interval
 
 For released iCourse playback, set `StuId`, `UISPsw`, and your usual `UIS_TOTP_SECRET` and pass `--course COURSE_ID` instead of `--video`. Use `--lecture LECTURE_ID` to select one session. When several views are present, the program favors teacher or classroom labels, then checks ambiguous camera views for a physical board. A synchronized alternate audio view is used if the camera has no sound. You can override the choice with `--camera` and `--audio-view`.
 
-For a fixed split-screen layout, `--roi 50,120,700,750` selects the board rectangle using left, top, right, bottom on a scale of 0 to 1000. An empty ROI enables automatic localization. The default model is `Qwen/Qwen3-VL-8B-Instruct`; `--model` selects another image-capable model available to your account. Shorter sampling intervals capture more board changes and use more model calls. Local results are written to a new output directory.
+For a fixed split-screen layout, `--roi 50,120,700,750` selects the board rectangle using left, top, right, bottom on a scale of 0 to 1000. An empty ROI enables automatic localization. The default `--model auto` selects a supported vision model from the live ModelScope catalog. Pass an explicit model ID to override it. The chosen model ID is saved in the timeline. Shorter sampling intervals capture more board changes and use more model calls. Local results are written to a new output directory.
 
 ## Project lineage
 

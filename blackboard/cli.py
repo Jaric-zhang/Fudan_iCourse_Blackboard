@@ -30,7 +30,7 @@ def arguments():
     parser.add_argument("--seconds", type=int, default=60, help="Clip duration; 0 for the rest of the lecture")
     parser.add_argument("--interval", type=int, default=20, help="Seconds between blackboard samples")
     parser.add_argument("--roi", default="", help="Fixed board left,top,right,bottom in 0..1000")
-    parser.add_argument("--model", default="Qwen/Qwen3-VL-8B-Instruct")
+    parser.add_argument("--model", default="auto")
     parser.add_argument("--out", type=Path, default=Path("results/notes"))
     parser.add_argument("--encrypted", action="store_true", help="Write only an encrypted ZIP at --out")
     args = parser.parse_args()
@@ -116,7 +116,7 @@ def run(args):
             panels = events[-1]["panels"] if signature == previous else reader.analyze(frame, args.roi, evidence, str(at))
             events.append({"time_ms": at, "panels": panels})
             previous = signature
-        meta.update(start_ms=offset, interval_seconds=args.interval, model=args.model)
+        meta.update(start_ms=offset, interval_seconds=args.interval, model=reader.model)
         save_notes(notes, meta, events, speech, end)
         if args.encrypted:
             encrypt_results(notes, dest)

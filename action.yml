@@ -12,7 +12,7 @@ inputs:
   interval: {description: Sample interval in seconds, default: '20'}
   camera: {description: Optional camera key, required: false}
   roi: {description: Optional normalized board coordinates, required: false}
-  model: {description: ModelScope vision model, default: 'Qwen/Qwen3-VL-8B-Instruct'}
+  model: {description: ModelScope vision model, default: 'auto'}
 runs:
   using: composite
   steps:

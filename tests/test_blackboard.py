@@ -11,10 +11,15 @@ from PIL import Image
 from blackboard.cli import sample_frame
 from blackboard.notes import save_notes
 from blackboard.recording import Unavailable, make_clip, published_views, select_camera
-from blackboard.vision import BoardReader, boxes, reading
+from blackboard.vision import BoardReader, boxes, catalog_choice, reading
 
 
 class RecognitionTests(unittest.TestCase):
+    def test_model_auto_selection_uses_live_catalog(self):
+        self.assertEqual(catalog_choice({"data": [{"id": "text-only"}, {"id": "Qwen/Qwen3.5-27B"}]}), "Qwen/Qwen3.5-27B")
+        with self.assertRaises(ValueError):
+            catalog_choice({"data": [{"id": "text-only"}]})
+
     def test_only_released_playback_has_streams(self):
         video = {"preview_url": "https://media.example/room.mp4?quality=high", "name": "教师"}
         data = {"video_list": {"v1": video}, "playurl": {"v2": "https://media.example/desktop.mp4"}}

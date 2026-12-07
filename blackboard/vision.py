@@ -25,6 +25,20 @@ readable, blank, unreadable, or no_board, and formulas an array of objects
 expressions uncertain and use \\square for an unknown symbol. If no expression can be
 read return an empty array. Escape LaTeX backslashes for JSON."""
 
+VISION_MODELS = (
+    "Qwen/Qwen3.5-35B-A3B", "Qwen/Qwen3.5-27B", "Qwen/Qwen3.5-122B-A10B",
+    "Qwen/Qwen3.5-397B-A17B", "Qwen/Qwen3-VL-32B-Instruct", "Qwen/Qwen3-VL-8B-Instruct",
+    "PaddlePaddle/ERNIE-4.5-VL-28B-A3B-PT",
+)
+
+
+def catalog_choice(catalog):
+    available = {entry.get("id") for entry in catalog.get("data", [])}
+    for name in VISION_MODELS:
+        if name in available:
+            return name
+    raise ValueError("No recognized vision model in the live catalog; specify an available image-capable model.")
+
 
 def boxes(payload):
     entries = payload["boards"]
@@ -73,7 +87,13 @@ class BoardReader:
         self.key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
         if not self.key:
             raise ValueError("Set DASHSCOPE_API_KEY to the repository's ModelScope key.")
-        self.endpoint = os.getenv("DASHSCOPE_BASE_URL", "https://api-inference.modelscope.cn/v1/").rstrip("/") + "/chat/completions"
+        base = os.getenv("DASHSCOPE_BASE_URL", "https://api-inference.modelscope.cn/v1/").rstrip("/")
+        self.endpoint = base + "/chat/completions"
+        if model == "auto":
+            reply = requests.get(base + "/models", headers={"Authorization": "Bearer " + self.key}, timeout=(12, 30))
+            reply.raise_for_status()
+            self.model = catalog_choice(reply.json())
+        print(f"Vision model: {self.model}", flush=True)
 
     def ask(self, image, prompt, validate, limit):
         view = image.copy()
@@ -85,6 +105,8 @@ class BoardReader:
                 "messages": [{"role": "user", "content": [
                     {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + data}},
                     {"type": "text", "text": prompt}]}]}
+        if self.model.startswith("Qwen/Qwen3.5-"):
+            body["enable_thinking"] = False
         for attempt in range(3):
             try:
                 response = requests.post(self.endpoint, headers={"Authorization": "Bearer " + self.key},
@@ -93,7 +115,13 @@ class BoardReader:
                     time.sleep(2 ** (attempt + 1))
                     continue
                 if response.status_code != 200:
-                    raise RuntimeError(f"Vision API HTTP {response.status_code} for model {self.model}")
+                    try:
+                        error = response.json().get("error", {})
+                        raw_code = error.get("code") if isinstance(error, dict) else None
+                        code = str(raw_code) if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(raw_code)) else "unspecified"
+                    except ValueError:
+                        code = "unspecified"
+                    raise RuntimeError(f"Vision API HTTP {response.status_code} ({code}) for model {self.model}")
                 reply = response.json()["choices"][0]["message"]["content"].strip()
                 reply = re.sub(r"^" + chr(96)*3 + r"(?:json)?\s*|\s*" + chr(96)*3 + r"$", "", reply)
                 return validate(json.loads(reply))
