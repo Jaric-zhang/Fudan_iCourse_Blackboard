@@ -1,0 +1,84 @@
+name: Read the classroom blackboard
+description: Extract physical board formulas and timestamped local speech recognition from released iCourse recordings.
+inputs:
+  stuid: {description: Subscriber student ID, required: true}
+  password: {description: Subscriber UIS password, required: true}
+  totp: {description: Subscriber TOTP configuration, required: false}
+  vision_key: {description: Subscriber ModelScope API key, required: true}
+  courses: {description: Comma-separated subscribed course IDs, required: true}
+  lecture: {description: Optional lecture ID, required: false}
+  start: {description: Start in seconds, default: '0'}
+  seconds: {description: Duration in seconds (zero for the rest of the lecture), default: '60'}
+  interval: {description: Sample interval in seconds, default: '20'}
+  camera: {description: Optional camera key, required: false}
+  roi: {description: Optional normalized board coordinates, required: false}
+  model: {description: ModelScope vision model, default: 'Qwen/Qwen3-VL-8B-Instruct'}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Check out subscriber libraries
+      uses: actions/checkout@v4
+      with:
+        repository: Jaric-zhang/Fudan_iCourse_Subscriber
+        ref: dd64b8c6d562c1991ff4e1dbe2fe270326e0c9dd
+        path: subscriber-lib
+        persist-credentials: false
+        sparse-checkout: src
+    - name: Install recognition dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m pip install --disable-pip-version-check -r "$GITHUB_ACTION_PATH/requirements.txt"
+        if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+        fi
+    - uses: actions/cache@v4
+      with:
+        key: asr-models-sense-voice-2024-07-17
+        path: |
+          sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/
+          silero_vad.onnx
+    - name: Prepare local speech models
+      shell: bash
+      run: |
+        set -euo pipefail
+        bundle=sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17
+        base=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
+        if [[ ! -s "$bundle/model.int8.onnx" || ! -s "$bundle/tokens.txt" ]]; then
+          curl -fsSL --retry 3 "$base/$bundle.tar.bz2" -o "$RUNNER_TEMP/asr.tar.bz2"
+          tar xjf "$RUNNER_TEMP/asr.tar.bz2"
+        fi
+        if [[ ! -s silero_vad.onnx ]]; then
+          curl -fsSL --retry 3 "$base/silero_vad.onnx" -o silero_vad.onnx
+        fi
+    - name: Recognize the selected clip
+      shell: bash
+      env:
+        StuId: ${{ inputs.stuid }}
+        UISPsw: ${{ inputs.password }}
+        UIS_TOTP_SECRET: ${{ inputs.totp }}
+        DASHSCOPE_API_KEY: ${{ inputs.vision_key }}
+        COURSE_IDS: ${{ inputs.courses }}
+        LECTURE: ${{ inputs.lecture }}
+        CAMERA: ${{ inputs.camera }}
+        START: ${{ inputs.start }}
+        SECONDS_TO_READ: ${{ inputs.seconds }}
+        INTERVAL: ${{ inputs.interval }}
+        ROI: ${{ inputs.roi }}
+        VISION_MODEL: ${{ inputs.model }}
+      run: |
+        set -euo pipefail
+        export PYTHONPATH="$GITHUB_ACTION_PATH:$GITHUB_WORKSPACE/subscriber-lib"
+        python -u -m blackboard.cli --lecture "$LECTURE" --camera "$CAMERA" --start "$START" \
+          --seconds "$SECONDS_TO_READ" --interval "$INTERVAL" --roi "$ROI" --model "$VISION_MODEL" \
+          --encrypted --out "$RUNNER_TEMP/blackboard-notes.zip.enc"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: blackboard-notes
+        path: ${{ runner.temp }}/blackboard-notes.zip.enc
+        if-no-files-found: error
+        retention-days: 7

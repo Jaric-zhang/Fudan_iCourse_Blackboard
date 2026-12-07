@@ -1,0 +1,120 @@
+"""Locate physical writing surfaces, then read the originals at crop resolution."""
+import base64
+import io
+import json
+import os
+import re
+import time
+
+from PIL import Image, ImageOps
+import requests
+
+
+LOCATE = """Locate the physical chalkboards/whiteboards on the classroom wall, including
+boards behind the instructor or beside a projection. Ignore projected slides, monitors,
+screenshares and people. Return only JSON {"boards":[[left,top,right,bottom], ...]}.
+Coordinates are integers on a 0..1000 scale relative to this image. Give one tight box per
+physical board panel, maximum four. For a slide-only scene return an empty list."""
+
+READ = """Transcribe only visible handwritten mathematical expressions on this physical
+classroom board, reading top to bottom, left to right. Ignore the instructor, slides,
+projected material, captions, posters and printed text. Do not infer hidden symbols or
+supply mathematically plausible missing lines. Return only JSON with status equal to
+readable, blank, unreadable, or no_board, and formulas an array of objects
+{"latex":"valid LaTeX without $ delimiters","uncertain":false}. Mark partly legible
+expressions uncertain and use \\square for an unknown symbol. If no expression can be
+read return an empty array. Escape LaTeX backslashes for JSON."""
+
+
+def boxes(payload):
+    entries = payload["boards"]
+    if not isinstance(entries, list) or len(entries) > 4:
+        raise ValueError("Invalid board list")
+    result = []
+    for entry in entries:
+        if not isinstance(entry, list) or len(entry) != 4 or not all(type(n) is int for n in entry):
+            raise ValueError("Invalid board box")
+        x, y, right, bottom = entry
+        if not (0 <= x < right <= 1000 and 0 <= y < bottom <= 1000):
+            raise ValueError("Board coordinates are outside the image")
+        result.append(entry)
+    return result
+
+
+def reading(payload):
+    status = payload["status"]
+    items = payload["formulas"]
+    if status not in {"readable", "blank", "unreadable", "no_board"} or not isinstance(items, list):
+        raise ValueError("Invalid reading")
+    if (status == "readable") != bool(items):
+        raise ValueError("Inconsistent formula status")
+    result = []
+    for item in items:
+        tex = item["latex"]
+        if not isinstance(tex, str) or not tex.strip() or any(ord(char) < 32 for char in tex):
+            raise ValueError("Malformed LaTeX text")
+        if type(item["uncertain"]) is not bool:
+            raise ValueError("Missing uncertainty flag")
+        result.append({"latex": tex.strip(), "uncertain": item["uncertain"]})
+    return {"status": status, "formulas": result}
+
+
+def crop(image, box):
+    x, y, right, bottom = box
+    w, h = image.size
+    left, top = min(w - 1, x * w // 1000), min(h - 1, y * h // 1000)
+    return image.crop((left, top, max(left + 1, (right * w + 999) // 1000),
+                        max(top + 1, (bottom * h + 999) // 1000)))
+
+
+class BoardReader:
+    def __init__(self, model):
+        self.model = model
+        self.key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
+        if not self.key:
+            raise ValueError("Set DASHSCOPE_API_KEY to the repository's ModelScope key.")
+        self.endpoint = os.getenv("DASHSCOPE_BASE_URL", "https://api-inference.modelscope.cn/v1/").rstrip("/") + "/chat/completions"
+
+    def ask(self, image, prompt, validate, limit):
+        view = image.copy()
+        view.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+        jpeg = io.BytesIO()
+        view.convert("RGB").save(jpeg, "JPEG", quality=91)
+        data = base64.b64encode(jpeg.getvalue()).decode("ascii")
+        body = {"model": self.model, "temperature": 0, "max_tokens": 1800,
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + data}},
+                    {"type": "text", "text": prompt}]}]}
+        for attempt in range(3):
+            try:
+                response = requests.post(self.endpoint, headers={"Authorization": "Bearer " + self.key},
+                                         json=body, timeout=(12, 100))
+                if response.status_code in {429, 500, 502, 503, 504} and attempt < 2:
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                if response.status_code != 200:
+                    raise RuntimeError(f"Vision API HTTP {response.status_code} for model {self.model}")
+                reply = response.json()["choices"][0]["message"]["content"].strip()
+                reply = re.sub(r"^" + chr(96)*3 + r"(?:json)?\s*|\s*" + chr(96)*3 + r"$", "", reply)
+                return validate(json.loads(reply))
+            except (requests.RequestException, ValueError, KeyError, TypeError, IndexError, AttributeError):
+                if attempt == 2:
+                    raise RuntimeError("Vision service failed or returned invalid structured output.") from None
+                time.sleep(2 ** attempt)
+
+    def locate(self, frame):
+        return self.ask(frame, LOCATE, boxes, 1280)
+
+    def analyze(self, frame, roi, evidence, tag):
+        image = ImageOps.exif_transpose(frame).convert("RGB")
+        areas = [roi] if roi else self.locate(image)
+        panels = []
+        for i, area in enumerate(areas):
+            region = crop(image, area)
+            result = self.ask(region, READ, reading, 2048)
+            if result["status"] == "no_board":
+                continue
+            filename = f"{tag}-{i + 1}.jpg"
+            region.save(evidence / filename, "JPEG", quality=93)
+            panels.append({**result, "box_1000": area, "image": "boards/" + filename})
+        return panels

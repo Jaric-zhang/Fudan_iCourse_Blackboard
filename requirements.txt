@@ -1,0 +1,6 @@
+requests>=2.32,<3
+Pillow>=10,<13
+numpy>=1.26,<3
+pycryptodome>=3.20,<4
+sherpa-onnx>=1.12,<2
+psutil>=5.9,<8
