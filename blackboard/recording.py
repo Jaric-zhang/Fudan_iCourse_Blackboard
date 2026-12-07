@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from urllib.parse import urlsplit
 
 
@@ -90,11 +91,22 @@ def find_recording(client, course_ids, lecture_id, requested, inspect_stream=Non
 def login():
     from src.api.webvpn import WebVPNSession
     from src.api.icourse import ICourseClient
-    vpn = WebVPNSession()
-    with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink):
-        vpn.login()
-        vpn.authenticate_icourse()
-    return ICourseClient(vpn)
+    for attempt in range(5):
+        vpn = WebVPNSession()
+        try:
+            with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink):
+                vpn.login()
+                vpn.authenticate_icourse()
+            return ICourseClient(vpn)
+        except RuntimeError as exc:
+            vpn.session.close()
+            if not str(exc).startswith("WebVPN session cold") or attempt == 4:
+                raise
+            print("WebVPN session not ready; retrying with a fresh session.", flush=True)
+            time.sleep(5)
+        except Exception:
+            vpn.session.close()
+            raise
 
 
 def probe(source):
