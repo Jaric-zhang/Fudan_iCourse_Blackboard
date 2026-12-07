@@ -11,10 +11,14 @@ from PIL import Image
 from blackboard.cli import sample_frame
 from blackboard.notes import save_notes
 from blackboard.recording import Unavailable, make_clip, published_views, select_camera
-from blackboard.vision import BoardReader, boxes, catalog_choice, reading
+from blackboard.vision import BoardReader, boxes, catalog_choice, reading, parse_reply
 
 
 class RecognitionTests(unittest.TestCase):
+    def test_model_box_formats_and_reasoning_wrapper(self):
+        wrapped = '<think>inspect [0]</think>\nHere is the result:\n[{"label":"blackboard","bbox_2d":[0.1,0.2,0.8,0.9]}]'
+        self.assertEqual(boxes(parse_reply(wrapped)), [[100, 200, 800, 900]])
+        self.assertEqual(boxes([{"label": "projected slide", "bbox_2d": [10, 20, 30, 40]}]), [])
     def test_model_auto_selection_uses_live_catalog(self):
         self.assertEqual(catalog_choice({"data": [{"id": "text-only"}, {"id": "Qwen/Qwen3.5-27B"}]}), "Qwen/Qwen3.5-27B")
         with self.assertRaises(ValueError):
@@ -36,6 +40,7 @@ class RecognitionTests(unittest.TestCase):
     def test_locate_then_read_original_board_pixels(self):
         frame = Image.new("RGB", (1600, 900), "white")
         reader = object.__new__(BoardReader)
+        reader.model = "test-model"
         sizes = []
         def fake_ask(image, prompt, validate, limit):
             sizes.append(image.size)
@@ -50,6 +55,7 @@ class RecognitionTests(unittest.TestCase):
 
     def test_slide_only_and_obscured_board_are_distinct(self):
         reader = object.__new__(BoardReader)
+        reader.model = "test-model"
         frame = Image.new("RGB", (300, 200))
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(reader, "ask", return_value=[]):

@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import math
 import os
 import re
 import time
@@ -41,18 +42,39 @@ def catalog_choice(catalog):
 
 
 def boxes(payload):
-    entries = payload["boards"]
+    entries = payload.get("boards") if isinstance(payload, dict) else payload
     if not isinstance(entries, list) or len(entries) > 4:
         raise ValueError("Invalid board list")
     result = []
     for entry in entries:
-        if not isinstance(entry, list) or len(entry) != 4 or not all(type(n) is int for n in entry):
+        if isinstance(entry, dict):
+            label = str(entry.get("label", "")).lower()
+            if label and not re.search(r"board|黑板|白板|板书", label):
+                continue
+            entry = entry.get("bbox_2d", entry.get("bbox", entry.get("box")))
+        if not isinstance(entry, list) or len(entry) != 4 or not all(type(n) in (int, float) and math.isfinite(n) for n in entry):
             raise ValueError("Invalid board box")
+        if max(entry) <= 1 and any(0 < n < 1 for n in entry):
+            entry = [n * 1000 for n in entry]
+        entry = [round(n) for n in entry]
         x, y, right, bottom = entry
         if not (0 <= x < right <= 1000 and 0 <= y < bottom <= 1000):
             raise ValueError("Board coordinates are outside the image")
         result.append(entry)
     return result
+
+
+def parse_reply(content):
+    if isinstance(content, list):
+        content = "".join(item.get("text", "") for item in content if isinstance(item, dict))
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("empty output")
+    text = content.rsplit("</think>", 1)[-1].strip()
+    start = re.search(r"[\[{]", text)
+    if not start:
+        raise ValueError("no JSON object")
+    value, _ = json.JSONDecoder().raw_decode(text[start.start():])
+    return value
 
 
 def reading(payload):
@@ -84,6 +106,7 @@ def crop(image, box):
 class BoardReader:
     def __init__(self, model):
         self.model = model
+        self.alternate = None
         self.key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
         if not self.key:
             raise ValueError("Set DASHSCOPE_API_KEY to the repository's ModelScope key.")
@@ -92,10 +115,24 @@ class BoardReader:
         if model == "auto":
             reply = requests.get(base + "/models", headers={"Authorization": "Bearer " + self.key}, timeout=(12, 30))
             reply.raise_for_status()
-            self.model = catalog_choice(reply.json())
+            catalog = reply.json()
+            self.model = catalog_choice(catalog)
+            available = {entry.get("id") for entry in catalog.get("data", [])}
+            self.alternate = next((m for m in (VISION_MODELS[-1], *VISION_MODELS)
+                                   if m != self.model and m in available), None)
         print(f"Vision model: {self.model}", flush=True)
 
     def ask(self, image, prompt, validate, limit):
+        try:
+            return self._request(image, prompt, validate, limit)
+        except RuntimeError as exc:
+            if not self.alternate or any(code in str(exc) for code in ("HTTP 401", "HTTP 403", "HTTP 429")):
+                raise
+            print(f"Primary vision model failed: {exc}. Trying {self.alternate}.", flush=True)
+            self.model, self.alternate = self.alternate, None
+            return self._request(image, prompt, validate, limit)
+
+    def _request(self, image, prompt, validate, limit):
         view = image.copy()
         view.thumbnail((limit, limit), Image.Resampling.LANCZOS)
         jpeg = io.BytesIO()
@@ -122,12 +159,22 @@ class BoardReader:
                     except ValueError:
                         code = "unspecified"
                     raise RuntimeError(f"Vision API HTTP {response.status_code} ({code}) for model {self.model}")
-                reply = response.json()["choices"][0]["message"]["content"].strip()
-                reply = re.sub(r"^" + chr(96)*3 + r"(?:json)?\s*|\s*" + chr(96)*3 + r"$", "", reply)
-                return validate(json.loads(reply))
-            except (requests.RequestException, ValueError, KeyError, TypeError, IndexError, AttributeError):
+                item = response.json()["choices"][0]
+                finish = str(item.get("finish_reason", "unknown"))
+                reply = item["message"].get("content")
+                try:
+                    value = parse_reply(reply)
+                    return validate(value)
+                except (ValueError, TypeError, KeyError) as exc:
+                    # Only report structure, never model text or image data.
+                    safe_finish = finish if finish in {"stop", "length", "content_filter"} else "other"
+                    detail = f"{validate.__name__}, {type(exc).__name__}, finish={safe_finish}, output_chars={len(reply or '')}"
+                    if attempt == 2:
+                        raise RuntimeError(f"Vision output could not be parsed ({detail}).") from None
+                    print(f"Retrying vision output ({detail}).", flush=True)
+            except (requests.RequestException, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
                 if attempt == 2:
-                    raise RuntimeError("Vision service failed or returned invalid structured output.") from None
+                    raise RuntimeError(f"Vision response failed ({validate.__name__}, {type(exc).__name__}).") from None
                 time.sleep(2 ** attempt)
 
     def locate(self, frame):
@@ -144,5 +191,5 @@ class BoardReader:
                 continue
             filename = f"{tag}-{i + 1}.jpg"
             region.save(evidence / filename, "JPEG", quality=93)
-            panels.append({**result, "box_1000": area, "image": "boards/" + filename})
+            panels.append({**result, "box_1000": area, "image": "boards/" + filename, "model": self.model})
         return panels
