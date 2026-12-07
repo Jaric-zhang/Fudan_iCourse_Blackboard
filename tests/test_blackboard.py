@@ -15,6 +15,13 @@ from blackboard.vision import BoardReader, boxes, catalog_choice, reading, parse
 
 
 class RecognitionTests(unittest.TestCase):
+    def test_nonempty_formula_lists_preserve_uncertain_results(self):
+        result = reading([{"latex": "x^2"}, "y=1"])
+        self.assertEqual(result, {"status":"readable", "formulas":[
+            {"latex":"x^2","uncertain":True}, {"latex":"y=1","uncertain":True}]})
+        self.assertEqual(reading({"status":"blank"})["formulas"], [])
+        with self.assertRaises(ValueError):
+            reading({"unrelated":"text"})
     def test_model_box_formats_and_reasoning_wrapper(self):
         wrapped = '<think>inspect [0]</think>\nHere is the result:\n[{"label":"blackboard","bbox_2d":[0.1,0.2,0.8,0.9]}]'
         self.assertEqual(boxes(parse_reply(wrapped)), [[100, 200, 800, 900]])
